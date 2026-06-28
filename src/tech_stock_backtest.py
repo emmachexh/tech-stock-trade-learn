@@ -16,7 +16,9 @@ LOOKBACK_DUAL = 5
 K1 = 0.5
 K2 = 0.5
 VOLUME_LOOKBACK = 20
-MAX_POSITIONS = 3
+MAX_POSITIONS = 5
+MAX_SINGLE_POSITION = 0.25
+TOP_SELECTION_PCT = 0.30
 COST_BPS = 5
 
 RESEARCH_SCORES = {
@@ -80,20 +82,32 @@ def build_macro_filter(data, index):
 
     risk_on = (
         (market["adj_close"] > macro["qqq_ma200"])
-        & (macro["qqq_mom20"] > -0.05)
+        & (macro["qqq_mom20"] > 0)
+        & (macro["vix"] < 20)
+    )
+
+    neutral = (
+        (market["adj_close"] > macro["qqq_ma200"])
+        & (~risk_on)
         & (macro["vix"] < 30)
+        & (macro["qqq_mom20"] > -0.05)
     )
 
     macro["gross_exposure"] = np.where(
-        market["adj_close"] > macro["qqq_ma200"],
-        np.where(risk_on, 1.0, 0.5),
-        0.0,
+        risk_on,
+        1.0,
+        np.where(neutral, 0.5, 0.0),
+    )
+    macro["regime"] = np.where(
+        risk_on,
+        "risk_on",
+        np.where(neutral, "neutral", "risk_off"),
     )
 
     return macro
 
 
-def calculate_research_score(symbol, macro_score, price_score):
+def calculate_stock_score(symbol, price_score, volume_score):
     scores = RESEARCH_SCORES.get(
         symbol,
         {"financial": 0.75, "earnings": 0.75, "news": 0.75},
@@ -102,8 +116,8 @@ def calculate_research_score(symbol, macro_score, price_score):
     return (
         scores["financial"] * 0.30
         + scores["earnings"] * 0.25
-        + macro_score * 0.20
-        + price_score * 0.15
+        + price_score * 0.25
+        + volume_score * 0.10
         + scores["news"] * 0.10
     )
 
@@ -133,27 +147,27 @@ def build_signals(data, index, universe, macro):
         momentum20 = df["adj_close"].pct_change(20)
         momentum60 = df["adj_close"].pct_change(60)
 
-        price_score = (
-            0.55 * momentum20
-            + 0.35 * momentum60
-            + 0.10 * (df["volume"] / vol20 - 1.0)
-        ).clip(-1, 1)
+        price_momentum_score = (0.60 * momentum20 + 0.40 * momentum60).clip(-1, 1)
+        volume_score = (df["volume"] / vol20 - 1.0).clip(-1, 1)
 
         for date in index:
-            macro_score = macro.at[date, "gross_exposure"]
-            ps = price_score.at[date]
+            ps = price_momentum_score.at[date]
+            vs = volume_score.at[date]
 
-            if pd.notna(ps):
-                final_score.at[date, symbol] = calculate_research_score(
+            if pd.notna(ps) and pd.notna(vs):
+                final_score.at[date, symbol] = calculate_stock_score(
                     symbol=symbol,
-                    macro_score=macro_score,
                     price_score=float((ps + 1) / 2),
+                    volume_score=float((vs + 1) / 2),
                 )
+
+        daily_return = df["adj_close"] / df["adj_open"] - 1.0
 
         entry_signal = (
             (df["adj_high"] > buy_line)
             & (df["adj_close"] > ma50)
             & (df["volume"] > 0.8 * vol20)
+            & (daily_return <= 0.08)
         )
 
         exit_signal = (df["adj_low"] < sell_line) | (df["adj_close"] < ma20)
@@ -201,7 +215,19 @@ def build_target_weights(raw_holding, final_score, macro, index, universe):
     target = pd.DataFrame(0.0, index=index, columns=universe)
 
     for date in index:
-        active = [symbol for symbol in universe if raw_holding.at[date, symbol] > 0]
+        daily_scores = final_score.loc[date].dropna()
+
+        if daily_scores.empty:
+            continue
+
+        cutoff = daily_scores.quantile(1 - TOP_SELECTION_PCT)
+        active = [
+            symbol
+            for symbol in universe
+            if raw_holding.at[date, symbol] > 0
+            and pd.notna(final_score.at[date, symbol])
+            and final_score.at[date, symbol] >= cutoff
+        ]
 
         if not active:
             continue
@@ -220,7 +246,8 @@ def build_target_weights(raw_holding, final_score, macro, index, universe):
         if gross <= 0:
             continue
 
-        weight = gross / len(selected)
+        target_slot_weight = gross / MAX_POSITIONS
+        weight = min(target_slot_weight, MAX_SINGLE_POSITION)
 
         for symbol in selected:
             target.at[date, symbol] = weight
@@ -263,6 +290,41 @@ def max_drawdown(series):
     return float((curve / curve.cummax() - 1).min())
 
 
+def annualized_return(series):
+    clean = series.fillna(0.0)
+    if clean.empty:
+        return 0.0
+    total = total_return(clean)
+    years = len(clean) / 252
+    if years <= 0 or total <= -1:
+        return 0.0
+    return float((1 + total) ** (1 / years) - 1)
+
+
+def annualized_volatility(series):
+    return float(series.fillna(0.0).std() * np.sqrt(252))
+
+
+def sharpe_ratio(series):
+    clean = series.fillna(0.0)
+    vol = clean.std()
+    if vol == 0 or pd.isna(vol):
+        return 0.0
+    return float(clean.mean() / vol * np.sqrt(252))
+
+
+def beta_to_benchmark(strategy_returns, benchmark_returns):
+    aligned = pd.concat(
+        [strategy_returns.fillna(0.0), benchmark_returns.fillna(0.0)],
+        axis=1,
+    ).dropna()
+    aligned.columns = ["strategy", "benchmark"]
+    benchmark_var = aligned["benchmark"].var()
+    if benchmark_var == 0 or pd.isna(benchmark_var):
+        return 0.0
+    return float(aligned["strategy"].cov(aligned["benchmark"]) / benchmark_var)
+
+
 def summarize(backtest, data, index, universe, weights, signal_log, months):
     latest_date = index.max()
     start_cutoff = latest_date - pd.DateOffset(months=months)
@@ -280,9 +342,15 @@ def summarize(backtest, data, index, universe, weights, signal_log, months):
     equal_weight_returns = pd.DataFrame(
         {symbol: data[symbol]["adj_open"] for symbol in universe}
     ).pct_change().loc[mask]
+    market_returns = data[MARKET_SYMBOL]["adj_open"].pct_change().loc[mask]
 
     benchmark["equal_weight_universe"] = float(
         (1 + equal_weight_returns.mean(axis=1).fillna(0.0)).cumprod().iloc[-1] - 1
+    )
+
+    beta = beta_to_benchmark(result["net_return"], market_returns)
+    alpha_vs_qqq = annualized_return(result["net_return"]) - beta * annualized_return(
+        market_returns
     )
 
     trades = weights.loc[mask].diff().fillna(weights.loc[mask]).stack()
@@ -312,7 +380,12 @@ def summarize(backtest, data, index, universe, weights, signal_log, months):
         "strategy": {
             "net_return": total_return(result["net_return"]),
             "gross_return": total_return(result["gross_return"]),
+            "annualized_return": annualized_return(result["net_return"]),
+            "annualized_volatility": annualized_volatility(result["net_return"]),
+            "sharpe_ratio": sharpe_ratio(result["net_return"]),
             "max_drawdown": max_drawdown(result["net_return"]),
+            "beta_to_qqq": beta,
+            "annualized_alpha_vs_qqq": alpha_vs_qqq,
             "average_gross_exposure": float(result["gross_exposure"].mean()),
             "turnover_sum": float(result["turnover"].sum()),
             "active_days": int((result["gross_exposure"] > 0).sum()),
@@ -406,4 +479,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
